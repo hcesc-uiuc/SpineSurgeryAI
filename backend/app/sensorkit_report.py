@@ -36,6 +36,7 @@ import psycopg2
 from dotenv import load_dotenv
 
 # uploads/other/<time>_<name> (before #85) or uploads/<study id>/other/<time>_<random>_<name>
+# <name> may end in -1, -2 when the phone sealed two files with the same index
 # Every SensorKit file the app writes (file prefix minus "sensorkit_")
 EXPECTED_SENSORS = [
     "sensorkit_accel_phone", "sensorkit_accel_watch", "sensorkit_gyro_phone", "sensorkit_wristdetection_watch",
@@ -45,7 +46,7 @@ EXPECTED_SENSORS = [
     "sensorkit_heartrate_watch",
 ]
 
-KEY_RE = re.compile(r"^uploads/(?:[^/]+/)?other/(\d{8}T\d{6})_(?:[0-9a-f]{8}_)?(sensorkit_[a-z]+_[a-z]+)_\d{5}\.csv$")
+KEY_RE = re.compile(r"^uploads/(?:[^/]+/)?other/(\d{8}T\d{6})_(?:[0-9a-f]{8}_)?(sensorkit_[a-z]+_[a-z]+)_\d{5}(?:-\d+)?\.csv$")
 
 
 def data_rows(s3, bucket, key):
