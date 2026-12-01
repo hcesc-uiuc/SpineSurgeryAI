@@ -39,6 +39,11 @@ enum ParticipantID {
     /// The current participant hash, or a neutral placeholder if login has
     /// not happened yet. Read by all upload paths.
     static var current: String {
-        UserDefaults.standard.string(forKey: storageKey) ?? "unidentified"
+        
+        // UserDefaults.standard.string(forKey: storageKey) ?? "unidentified"
+        
+        //Temporarily using textfield value from debug
+        UserDefaults.standard.string(forKey: "journey_participant_id_temp") ?? "unidentified"
+        
     }
 }
