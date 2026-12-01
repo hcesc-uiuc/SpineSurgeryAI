@@ -71,7 +71,11 @@ class SensorKitFetcher: NSObject {
     private var fetchStartedAt = Date.distantPast
 
     /// A run is in progress (one that never called back stops counting after 30 min).
-    var isRunning: Bool { isFetching && Date().timeIntervalSince(fetchStartedAt) <= 30 * 60 }
+    /// Mash: What is the purpose?
+    var isRunning: Bool {
+        isFetching
+        && Date().timeIntervalSince(fetchStartedAt) <= 30 * 60
+    }
 
     /// When this sensor last finished a run without failing (caught up or
     /// stopped by a limit). BackgroundScheduler's hourly limit waits until
@@ -234,6 +238,8 @@ class SensorKitFetcher: NSObject {
             Logger.shared.append("\(logTag): Fetch already running, skipping")
             return
         }
+        
+        
         isFetching = true
         fetchStartedAt = Date()
         print("\(logTag): Sensorkit is authorized, fetching devices")
