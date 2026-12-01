@@ -93,7 +93,7 @@ struct MainAppView: View {
             guard !hasStartedCollection else { return }
             hasStartedCollection = true
             // All permissions have been granted — begin data collection.
-            AcclerometerRecorder.shared.startRecording()
+            // Phone accelerometer comes from SensorKit now (SensorKit_AccelPhone.swift).
             // HealthkitRecorder.shared.getHealthKitData()
             // #if !targetEnvironment(simulator)
             // // SensorKitAccelerometerFetcher.shared.startRecording()
@@ -103,6 +103,12 @@ struct MainAppView: View {
             BackgroundScheduler.shared.scheduleUploadBGTask()
             BackgroundScheduler.shared.scheduleBackgroundSensorkitFetch()
             BackgroundScheduler.shared.scheduleHealthResearchBGProcessingTask()
+            // A cold launch into the foreground does not fire the .active change below
+            #if !targetEnvironment(simulator)
+            BackgroundScheduler.shared.fetchSensorKitIfDue(trigger: "app launch")
+            BackgroundScheduler.shared.uploadIfDue(trigger: "app launch")
+            BackgroundScheduler.shared.logBackgroundSettings(reason: "app launch")
+            #endif
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
             if newPhase == .background {
@@ -122,6 +128,11 @@ struct MainAppView: View {
                 // this immediately resets permissionsComplete and routes them
                 // back through PermissionsFlowView before any data is missed.
                 auditPermissionsOnForeground()
+                #if !targetEnvironment(simulator)
+                BackgroundScheduler.shared.fetchSensorKitIfDue(trigger: "app opened")
+                BackgroundScheduler.shared.uploadIfDue(trigger: "app opened")
+                BackgroundScheduler.shared.logBackgroundSettings(reason: "app opened")
+                #endif
                 
             } else if newPhase == .inactive {
                 print("App is inactive")

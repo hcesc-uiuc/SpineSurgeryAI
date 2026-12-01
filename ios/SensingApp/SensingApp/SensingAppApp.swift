@@ -152,7 +152,12 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         if let folderURL = createFolder(named: "processed") {
             print("Ready to use: \(folderURL)")
         }
-        
+        sealOrphanedPartFiles()
+        if let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            SQLiteSaver.foldLeftoverWALFiles(in: docsURL.appendingPathComponent("to-be-processed"),
+                                             activeName: UserDefaults.standard.string(forKey: "dbFileName"))
+        }
+
         //forcing sqlite files to initialize
         //        _ = SQLiteSaver.shared
         
@@ -181,7 +186,25 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         SensorKitDeviceUsageFetcher.shared.startRecordingWithAuthorizationCheck()
         SensorKitWristTemperatureFetcher.shared.startRecordingWithAuthorizationCheck()
         SensorKitHeartRateFetcher.shared.startRecordingWithAuthorizationCheck()
-        
+
+        // Gap windows found on the server, copied onto the phone to fetch again
+        // (SensorKitRecheck). Read once, then renamed.
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let url = docs.appendingPathComponent(SensorKitRecheck.importFileName)
+            if FileManager.default.fileExists(atPath: url.path) {
+                let chunks = Dictionary(uniqueKeysWithValues: SensorKitRegistry.all.map { ($0.prefix, $0.chunkLength) })
+                let n = SensorKitRecheck.importFile(url, chunks: chunks)
+                Logger.shared.append("Queued \(n) gap window(s) from \(SensorKitRecheck.importFileName) for a recheck")
+            }
+        }
+
+        // Runs on every launch, including background relaunches for location
+        BackgroundScheduler.shared.fetchSensorKitIfDue(trigger: "relaunch")
+        // Log Low Power Mode changes: it stops iOS running background tasks
+        NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange,
+                                               object: nil, queue: .main) { _ in
+            BackgroundScheduler.shared.logBackgroundSettings(reason: "Low Power Mode changed")
+        }
         #endif
         
         registerForPushNotifications()
@@ -249,6 +272,18 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         BackgroundScheduler.shared.scheduleBGProcessingTask()
         BackgroundScheduler.shared.scheduleBackgroundSensorkitFetch()
         BackgroundScheduler.shared.scheduleHealthResearchBGProcessingTask()
+
+        // A silent push (every 15 min from the server, delivered when iOS
+        // chooses) is a chance to fetch if the phone happens to be unlocked.
+        // iOS must be told when we are done; never telling it can cost the
+        // app future background time.
+        #if !targetEnvironment(simulator)
+        BackgroundScheduler.shared.fetchSensorKitIfDue(trigger: "silent push", onDecision: { started in
+            completionHandler(started ? .newData : .noData)
+        })
+        #else
+        completionHandler(.noData)
+        #endif
     }
 
     func applicationDidEnterBackground(_ application: UIApplication) {
@@ -261,6 +296,35 @@ class AppDelegate: NSObject, UIApplicationDelegate {
 
     func applicationWillTerminate(_ application: UIApplication) {
         print("App is about to terminate")
+    }
+
+    /// Seals ".part" files left behind by a previous run. Nothing holds them open
+    /// now, so renaming them hands them to the uploader instead of stranding them.
+    func sealOrphanedPartFiles() {
+        let fileManager = FileManager.default
+        guard let docsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let toBeProcessed = docsURL.appendingPathComponent("to-be-processed")
+
+        let urls = (try? fileManager.contentsOfDirectory(at: toBeProcessed,
+                                                         includingPropertiesForKeys: nil,
+                                                         options: [.skipsHiddenFiles])) ?? []
+        for url in urls where url.pathExtension == SensorKitFetcher.partExtension {
+            // Cut off a chunk that was being written when the app was killed;
+            // it is fetched again in full, so its rows would be duplicates.
+            guard SensorKitFetcher.trimToCommitted(url) else {
+                Logger.shared.append("Deleted orphaned \(url.lastPathComponent): no completed chunk")
+                continue
+            }
+            do {
+                // seal() picks a free name if the final one is taken; deleting
+                // the .part in that case would throw its rows away.
+                let sealed = try fileManager.seal(url)
+                print("Sealed orphaned \(sealed.lastPathComponent)")
+                Logger.shared.append("Sealed orphaned \(sealed.lastPathComponent)")
+            } catch {
+                print("Failed to seal orphaned \(url.lastPathComponent): \(error)")
+            }
+        }
     }
 
     func createFolder(

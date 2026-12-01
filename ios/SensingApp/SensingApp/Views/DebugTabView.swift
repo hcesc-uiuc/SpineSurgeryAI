@@ -17,6 +17,7 @@ struct DebugTabView: View {
     @State private var showDeniedAlert   = false
     @State private var showSettingsAlert = false
     @State private var showImportData    = false
+    @State private var showSensorKitStatus = false
     @State private var healthCheckResult: String?
     @StateObject var HKManager = HealthKitManager()
     @Environment(\.scenePhase) var scenePhase
@@ -50,6 +51,13 @@ struct DebugTabView: View {
             }
             .padding(.top, 10)
             
+
+            Button("SensorKit status…") {
+                showSensorKitStatus = true
+            }
+            .sheet(isPresented: $showSensorKitStatus) {
+                SensorKitStatusView()
+            }
 
             Button("Ask for sensorkit permissions") {
                 let sk = SensorKitManager()
@@ -136,6 +144,8 @@ struct DebugTabView: View {
             
             Button("Upload All Files") {
                 Task {
+                    // Same as the background task: seal the database before uploading.
+                    SQLiteSaver.shared.flushDataToDb(forceNewFile: true)
                     await Uploader.shared.uploadFolder()
                 }
             }.padding(.top, 20)
@@ -370,8 +380,7 @@ struct DebugTabView: View {
             print("Motion & Fitness permission is not determined.")
             requestMotionPermission()
         case .authorized:
-            print("Motion & Fitness permission is authorized. Started recording.")
-            AcclerometerRecorder.shared.startRecording()
+            print("Motion & Fitness permission is authorized.")
         case .denied:
             print("Motion & Fitness permission is denied.")
             showPermissionDeniedAlert()
@@ -391,7 +400,6 @@ struct DebugTabView: View {
                 switch status {
                 case .authorized:
                     print("Motion permission granted")
-                    AcclerometerRecorder.shared.startRecording()
                 case .denied, .restricted:
                     print("Motion permission denied/restricted")
                 case .notDetermined:

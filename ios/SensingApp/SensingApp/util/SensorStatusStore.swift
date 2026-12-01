@@ -325,16 +325,82 @@ nonisolated struct SensorKitStamp {
     let kind: SensorKind
     private var newest: Date?
 
+    // This run so far, for SensorRunLog (#85). Results of the chunk being
+    // fetched are kept apart until it commits, so a discarded chunk does not
+    // count.
+    private var runResults = 0
+    private var runStart: Date?
+    private var runEnd: Date?
+    private var chunkResults = 0
+    private var chunkStart: Date?
+    private var chunkEnd: Date?
+
+    /// The standalone fetchers record their run when they save. SensorKitFetcher
+    /// saves after every chunk, so it turns this off and calls finishRun itself
+    /// with rows written and why the run stopped.
+    var recordsRunOnSave = true
+
     init(_ kind: SensorKind) { self.kind = kind }
 
     mutating func saw(_ result: SRFetchResult<AnyObject>) {
         let date = Date(timeIntervalSinceReferenceDate: result.timestamp.toCFAbsoluteTime())
         newest = max(newest ?? date, date)
+        chunkResults += 1
+        chunkStart = min(chunkStart ?? date, date)
+        chunkEnd = max(chunkEnd ?? date, date)
+    }
+
+    /// Newest sample of the chunk being fetched (nil if it returned none).
+    var chunkNewest: Date? { chunkEnd }
+
+    /// The chunk's rows are written and its window committed.
+    mutating func commitChunk() {
+        runResults += chunkResults
+        if let s = chunkStart { runStart = min(runStart ?? s, s) }
+        if let e = chunkEnd { runEnd = max(runEnd ?? e, e) }
+        discardChunk()
+    }
+
+    /// The chunk failed and its rows were cut off.
+    mutating func discardChunk() {
+        chunkResults = 0
+        chunkStart = nil
+        chunkEnd = nil
+    }
+
+    /// A new run starts: drop anything left from one that never finished.
+    mutating func startRun() {
+        discardChunk()
+        runResults = 0
+        runStart = nil
+        runEnd = nil
     }
 
     mutating func save() {
         if let newest { SensorStatusStore.shared.record(kind, at: newest) }
         newest = nil
+        if recordsRunOnSave {
+            commitChunk()
+            finishRun(samples: nil, unit: "results", chunks: nil, megabytes: nil,
+                      stopReason: "complete", failed: false)
+        }
+    }
+
+    /// Records this run in SensorRunLog and starts counting a new one.
+    /// `samples` nil means the number of SensorKit results seen.
+    @discardableResult
+    mutating func finishRun(samples: Int?, unit: String, chunks: Int?, megabytes: Int?,
+                            stopReason: String, failed: Bool) -> SensorRunRecord {
+        let r = SensorRunRecord(finishedAt: Date(), trigger: SensorRunLog.currentTrigger,
+                                samples: samples ?? runResults, unit: unit,
+                                dataStart: runStart, dataEnd: runEnd,
+                                chunks: chunks, megabytes: megabytes,
+                                stopReason: stopReason, failed: failed)
+        SensorRunLog.record(r, kind: kind)
+        runResults = 0
+        runStart = nil
+        runEnd = nil
+        return r
     }
 }
 
