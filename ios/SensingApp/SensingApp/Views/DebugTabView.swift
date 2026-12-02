@@ -17,145 +17,214 @@ struct DebugTabView: View {
     @State private var showDeniedAlert   = false
     @State private var showSettingsAlert = false
     @State private var showImportData    = false
+    @State private var showSensorKitStatus = false
     @State private var healthCheckResult: String?
+    @State private var participantIDInput: String = ""
+    @AppStorage("journey_participant_id_temp") private var savedParticipantID: String = ParticipantID.current
+    @State private var showSavedToast = false
     @StateObject var HKManager = HealthKitManager()
     @Environment(\.scenePhase) var scenePhase
     let motionActivityManager = CMMotionActivityManager()
 
     var body: some View {
-        VStack {
-            Text("Journey app")
-                .font(.title2)
-                .padding()
-            
-            // Load sensor values from a CSV instead of editing them in code.
-            Button("Imported Data…") {
-                showImportData = true
-            }
-            .padding(.top, 10)
-            .sheet(isPresented: $showImportData) {
-                ImportDataView()
-            }
+        ScrollView {
+            VStack {
+                Text("Journey app")
+                    .font(.title2)
+                    .padding(5)
 
-            Button("Ask for sensorkit permissions") {
-                let sk = SensorKitManager()
-                sk.askForAuthorization()
-            }
-            .padding(.top, 10)
-
-            //            Button("Fetch Recorded Data") {
-            //                Task { await fetchRecordedData() }
-            //            }
-            //            .padding(.top, 10)
-            
-            //            Button("Start Survey") {
-            //                isSurveyPresented = true
-            //            }
-            //            .disabled(appState.isCompletedToday)
-            //            .sheet(isPresented: $isSurveyPresented) {
-            //                SurgerySurveyView(appState: appState, authManager: authManager)
-            //            }
-            
-            //            Button("Fetch data") {
-            //                Task { await self.fetchRecordedData() }
-            //            }.padding(.top, 30)
-            
-            Button("Store Sensorkit Data") {
-                Task {
-                    print("SensorKit fetcher is called")
-                    SensorKitRegistry.all.forEach { $0.fetchLatestData() }
-                    SensorKitAccelerometerFetcher.shared.fetchLatestData()
-                    //SensorKitGyroscopeFetcher.shared.fetchLatestData()
-                    //SensorKitWristDetectionFetcher.shared.fetchLatestData()
-                    SensorKitPPGFetcher.shared.fetchLatestData()
-                    SensorKitAmbientLightFetcher.shared.fetchLatestData()
-                    SensorKitDeviceUsageFetcher.shared.fetchLatestData()
-                    SensorKitWristTemperatureFetcher.shared.fetchLatestData()
-                    SensorKitHeartRateFetcher.shared.fetchLatestData()
-                }
-            }.padding(.top, 20)
-            
-            Button("Insert 1hr Accel to sqlite/csv") {
-                AcclerometerRecorder.shared.simulateAccelerometerDataStroage()
-            }.padding(.top, 20)
-            
-            Button("Insert into SQLite db") {
-                Task {
-                    //Task will happen asynchronously
-                    let N = 50
-                    for i in 0..<N {
+                HStack {
+                    TextField("Participant ID", text: $participantIDInput)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .onAppear {
+                            if savedParticipantID != "unidentified" {
+                                participantIDInput = savedParticipantID
+                            }else{
+                                participantIDInput = "Add a userid"
+                            }
+                        }
+                    Button("Save") {
+                        savedParticipantID = participantIDInput
+                        UserDefaults.standard.set(participantIDInput, forKey: "journey_participant_id_temp")
                         
-                        let unixTime = Date().timeIntervalSince1970 * 1000
+                        // UIApplication​.shared​.send​Action(resign​First​Responder…) dismisses the keyboard immediately on Save
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                         
-                        // random size of 2-4 with random content
-                        let size  = Int.random(in: 2...4)
-                        let bytes = (0..<size).map { _ in UInt8.random(in: 0...255) }
-                        
-                        //database writes
-                        SQLiteSaver.shared.addRow(
-                            timestamp: unixTime,
-                            dataType: DataType.dummy,
-                            blob: bytes,
-                            counter: i
-                        )
+                        //a capsule-shaped Text("​Participant ​ID saved") using .thin​Material appears below the text field, fades in with with​Animation, then auto-dismisses after 2 seconds
+                        withAnimation { showSavedToast = true }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                            withAnimation { showSavedToast = false }
+                        }
                     }
-                    
-                    // For the demo we are forcing a new file.
-                    // This does not work as the consumer is thread.
-                    // This is called before consumer finishes processing,
-                    // unless we wait 2 seconds.
-                    //
-                    // DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
-                    //     SQLiteSaver.shared.flushDataToDb(forceNewFile: true)
-                    // }
+                    .buttonStyle(.borderedProminent)
                 }
-            }.padding(.top, 20)
-            Button("Flush and create new file") {
-                Task {
-                    SQLiteSaver.shared.flushDataToDb(forceNewFile: true)
-                }
-            }.padding(.top, 10)
-            
-            Button("Print schedule bg task") {
-                Task { BackgroundScheduler.shared.printScheduledBackgroundTasks() }
-            }.padding(.top, 20)
-            
-            Button("Upload All Files") {
-                Task {
-                    await Uploader.shared.uploadFolder()
-                }
-            }.padding(.top, 20)
-            
-            Button("Print log data") {
-                Task { self.printCurrentLogFile() }
-            }.padding(.top, 20)
-            
-            Button("Get HealthKit data") {
-                Task {
-                    HealthkitRecorder.shared.getHealthKitData()
-                }
-            }.padding(.top, 20)
+                .padding(.horizontal)
+                .padding(.bottom, 4)
 
-            // Proves reading Health doesn't use data up. Writes no file.
-            Button("Check HealthKit reads keep data") {
-                runHealthReadCheck()
-            }.padding(.top, 10)
-            
-            if CLLocationManager().authorizationStatus != .authorizedAlways {
-                Button("Always allow location") {
-                    Task { showSettingsAlert = true }
+                if showSavedToast {
+                    Text("Participant ID saved")
+                        .font(.subheadline)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(.thinMaterial, in: Capsule())
+                        .transition(.opacity)
+                }
+
+                // Load sensor values from a CSV instead of editing them in code.
+                Button("Imported Data…") {
+                    showImportData = true
+                }
+                .padding(.top, 10)
+                .sheet(isPresented: $showImportData) {
+                    ImportDataView()
+                }
+                
+                Button("Delete last 15 days of files") {
+                    /* Example: clean the app's to-be-processed folder */
+                    let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                        .appendingPathComponent("processed")
+                    let preview = Uploader.shared.deleteFilesCreatedInLast(days: 15, in: dir, dryRun: true)
+                    let removed = Uploader.shared.deleteFilesCreatedInLast(days: 15, in: dir)
+                    let names = removed.map { $0.lastPathComponent }.joined(separator: "\n  ")
+                    
+                    print("Deleted \(removed.count) files from \(dir.lastPathComponent):\n  \(names)")
+                    Logger.shared.append("Deleted \(removed.count) files from \(dir.lastPathComponent):\n  \(names)")
+                }
+                .padding(.top, 10)
+                
+
+                Button("SensorKit status…") {
+                    showSensorKitStatus = true
+                }
+                .sheet(isPresented: $showSensorKitStatus) {
+                    SensorKitStatusView()
+                }
+
+                Button("Ask for sensorkit permissions") {
+                    let sk = SensorKitManager()
+                    sk.askForAuthorization()
+                }
+                .padding(.top, 10)
+
+                //            Button("Fetch Recorded Data") {
+                //                Task { await fetchRecordedData() }
+                //            }
+                //            .padding(.top, 10)
+                
+                //            Button("Start Survey") {
+                //                isSurveyPresented = true
+                //            }
+                //            .disabled(appState.isCompletedToday)
+                //            .sheet(isPresented: $isSurveyPresented) {
+                //                SurgerySurveyView(appState: appState, authManager: authManager)
+                //            }
+                
+                //            Button("Fetch data") {
+                //                Task { await self.fetchRecordedData() }
+                //            }.padding(.top, 30)
+                
+                Button("Store Sensorkit Data") {
+                    Task {
+                        print("SensorKit fetcher is called")
+                        SensorKitRegistry.all.forEach { $0.fetchLatestData() }
+                        SensorKitAccelerometerFetcher.shared.fetchLatestData()
+                        //SensorKitGyroscopeFetcher.shared.fetchLatestData()
+                        //SensorKitWristDetectionFetcher.shared.fetchLatestData()
+                        SensorKitPPGFetcher.shared.fetchLatestData()
+                        SensorKitAmbientLightFetcher.shared.fetchLatestData()
+                        SensorKitDeviceUsageFetcher.shared.fetchLatestData()
+                        SensorKitWristTemperatureFetcher.shared.fetchLatestData()
+                        SensorKitHeartRateFetcher.shared.fetchLatestData()
+                    }
+                }.padding(.top, 10)
+                
+                Button("Insert 1hr Accel to sqlite/csv") {
+                    AcclerometerRecorder.shared.simulateAccelerometerDataStroage()
+                }.padding(.top, 10)
+                
+                Button("Insert into SQLite db") {
+                    Task {
+                        //Task will happen asynchronously
+                        let N = 50
+                        for i in 0..<N {
+                            
+                            let unixTime = Date().timeIntervalSince1970 * 1000
+                            
+                            // random size of 2-4 with random content
+                            let size  = Int.random(in: 2...4)
+                            let bytes = (0..<size).map { _ in UInt8.random(in: 0...255) }
+                            
+                            //database writes
+                            SQLiteSaver.shared.addRow(
+                                timestamp: unixTime,
+                                dataType: DataType.dummy,
+                                blob: bytes,
+                                counter: i
+                            )
+                        }
+                        
+                        // For the demo we are forcing a new file.
+                        // This does not work as the consumer is thread.
+                        // This is called before consumer finishes processing,
+                        // unless we wait 2 seconds.
+                        //
+                        // DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+                        //     SQLiteSaver.shared.flushDataToDb(forceNewFile: true)
+                        // }
+                    }
+                }.padding(.top, 10)
+                Button("Flush and create new file") {
+                    Task {
+                        SQLiteSaver.shared.flushDataToDb(forceNewFile: true)
+                    }
+                }.padding(.top, 10)
+                
+                Button("Print schedule bg task") {
+                    Task { BackgroundScheduler.shared.printScheduledBackgroundTasks() }
+                }.padding(.top, 10)
+                
+                Button("Upload All Files") {
+                    Task {
+                        // Same as the background task: seal the database before uploading.
+                        SQLiteSaver.shared.flushDataToDb(forceNewFile: true)
+                        await Uploader.shared.uploadFolder()
+                    }
+                }.padding(.top, 10)
+                
+                Button("Print log data") {
+                    Task { self.printCurrentLogFile() }
+                }.padding(.top, 10)
+                
+                Button("Get HealthKit data") {
+                    Task {
+                        HealthkitRecorder.shared.getHealthKitData()
+                    }
+                }.padding(.top, 10)
+
+                // Proves reading Health doesn't use data up. Writes no file.
+                Button("Check HealthKit reads keep data") {
+                    runHealthReadCheck()
+                }.padding(.top, 10)
+                
+                if CLLocationManager().authorizationStatus != .authorizedAlways {
+                    Button("Always allow location") {
+                        Task { showSettingsAlert = true }
+                    }.padding(.top, 10)
+                }
+                
+                if CLLocationManager().authorizationStatus == .authorizedAlways {
+                    Text("Always allow location granted")
+                        .padding(.top, 10)
+                }
+                
+                Button("Log Out") {
+                    onLogout()
                 }.padding(.top, 10)
             }
-            
-            if CLLocationManager().authorizationStatus == .authorizedAlways {
-                Text("Always allow location granted")
-                    .padding(.top, 10)
-            }
-            
-            Button("Log Out") {
-                onLogout()
-            }.padding(.top, 20)
-        }
+        } // ScrollView
+        .scrollDismissesKeyboard(.interactively)
         .padding()
         .alert("Motion Access Denied",
                isPresented: $showDeniedAlert,
@@ -356,8 +425,7 @@ struct DebugTabView: View {
             print("Motion & Fitness permission is not determined.")
             requestMotionPermission()
         case .authorized:
-            print("Motion & Fitness permission is authorized. Started recording.")
-            AcclerometerRecorder.shared.startRecording()
+            print("Motion & Fitness permission is authorized.")
         case .denied:
             print("Motion & Fitness permission is denied.")
             showPermissionDeniedAlert()
@@ -377,7 +445,6 @@ struct DebugTabView: View {
                 switch status {
                 case .authorized:
                     print("Motion permission granted")
-                    AcclerometerRecorder.shared.startRecording()
                 case .denied, .restricted:
                     print("Motion permission denied/restricted")
                 case .notDetermined:
