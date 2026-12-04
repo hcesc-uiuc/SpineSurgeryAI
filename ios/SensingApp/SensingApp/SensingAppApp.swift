@@ -180,8 +180,6 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         */
       
         SensorKitRegistry.all.forEach { $0.startRecordingWithAuthorizationCheck() }
-        // Issue #74: ask once for sensors added after the participant onboarded.
-        SensorKitRegistry.requestMissingAuthorizationIfNeeded()
 
         /* Mash Todo: Check if we need this.
          */
