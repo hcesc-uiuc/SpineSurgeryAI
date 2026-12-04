@@ -10,113 +10,68 @@ import HealthKit
 import UserNotifications
 import SensorKit
 
-// ============================================================
-// MARK: - PermissionsFlowView Documentation
-// ============================================================
-//
-// PURPOSE:
-// Presents a sequential, full-screen onboarding flow requesting
-// all permissions required by the Journey app. Shown whenever
-// permissionsComplete == false, which happens on:
-//   1. First ever install
-//   2. Reinstall (Keychain sentinel cleared)
-//   3. Permission revoked (auditPermissions() in AuthLoginView detected it)
-//   4. User returns from background with a revoked permission
-//      (scenePhase observer in MainAppView resets permissionsComplete)
-//
-// PERMISSION ORDER (5 steps):
-//   1. Motion & Activity  — CMMotionActivityManager
-//   2. Location           — CLLocationManager (ALWAYS required, not WhenInUse)
-//   3. SensorKit          — SRSensorReader (screen time, keyboard, accelerometer)
-//   4. Notifications      — UNUserNotificationCenter
-//   5. Health Data        — HKHealthStore (moved to last — triggers large system sheet)
-//
-// WHY HEALTH IS LAST:
-//   Apple's HealthKit permission sheet is a large multi-item picker showing
-//   every data type we request. It is more overwhelming than other prompts.
-//   Placing it last means patients have already committed to the flow before
-//   seeing it, improving completion rate.
-//
-// DARK MODE FIX:
-//   All colors in this view are hardcoded warm tones that look correct in
-//   light mode only. .preferredColorScheme(.light) is applied to the root
-//   ZStack to force light mode regardless of device setting. This prevents
-//   white text appearing on a white/warm background in dark mode.
-//
-// NOTIFICATIONS FIX:
-//   AppDelegate.registerForPushNotifications() was calling
-//   UNUserNotificationCenter.requestAuthorization() at launch, which caused
-//   iOS to silently skip our prompt here (iOS only shows it once per install).
-//   That call has been removed from AppDelegate — this view now owns the
-//   notification prompt entirely.
-//
-// PERMISSION PERSISTENCE:
-//   permissionsComplete is AppStorage (UserDefaults). On reinstall it may
-//   survive — see AuthLoginView.detectReinstall() for Keychain sentinel fix.
-//   The flow always shows only cards for permissions that are not currently
-//   granted; a genuinely fresh device (all five notDetermined) shows all 5.
-//   If all permissions are already granted on entry, completes immediately.
-//   Issue #83: "granted" comes from PermissionAudit, and a card never lets the
-//   patient past while its permission is off. The SensorKit card lists each
-//   sensor that is turned off; cards re-check when the app returns from Settings.
-//
-// SIMULATOR NOTE:
-//   SensorKit cannot be authorized on the iOS simulator — there is no
-//   Settings entry and no system prompt. All SensorKit checks are guarded
-//   with #if targetEnvironment(simulator) and return true automatically
-//   so the flow is not blocked during development.
-//
-// ============================================================
+// One card per permission that is off (PermissionAudit.isGranted), shown whenever
+// permissionsComplete is false: first install, reinstall, or anything turned off
+// later (launch audit in AuthLoginView, foreground audit in MainAppView).
+// A card never lets the patient past while its permission is off, and re-checks
+// when the app comes back from Settings. Health is last (biggest sheet).
+// The notification prompt lives only here: iOS shows it once per install.
 
 // MARK: - Permission Model
 
 enum JourneyPermission: CaseIterable, Identifiable {
     
-    //disable sensorkit for now
-    case motion, location, sensorKit, notifications, health
-    // case motion, location, notifications, health
-    
+    // Health stays last (biggest sheet). Background refresh has no prompt, only Settings.
+    case motion, location, sensorKit, notifications, backgroundRefresh, health
+
     var id: Self { self }
 
     var icon: String {
         switch self {
-        case .motion:        return "figure.walk.motion"
-        case .location:      return "location.fill"
-        case .sensorKit:     return "iphone.radiowaves.left.and.right"
-        case .notifications: return "bell.fill"
-        case .health:        return "heart.fill"
+        case .motion:            return "figure.walk.motion"
+        case .location:          return "location.fill"
+        case .sensorKit:         return "iphone.radiowaves.left.and.right"
+        case .notifications:     return "bell.fill"
+        case .backgroundRefresh: return "arrow.triangle.2.circlepath"
+        case .health:            return "heart.fill"
         }
     }
 
     var iconColor: Color {
         switch self {
-        case .motion:        return Color(red: 0.80, green: 0.65, blue: 0.58)
-        case .location:      return Color(red: 0.42, green: 0.62, blue: 0.55)
-        case .sensorKit:     return Color(red: 0.38, green: 0.55, blue: 0.75)
-        case .notifications: return Color(red: 0.55, green: 0.48, blue: 0.75)
-        case .health:        return Color(red: 0.80, green: 0.35, blue: 0.38)
+        case .motion:            return Color(red: 0.80, green: 0.65, blue: 0.58)
+        case .location:          return Color(red: 0.42, green: 0.62, blue: 0.55)
+        case .sensorKit:         return Color(red: 0.38, green: 0.55, blue: 0.75)
+        case .notifications:     return Color(red: 0.55, green: 0.48, blue: 0.75)
+        case .backgroundRefresh: return Color(red: 0.62, green: 0.52, blue: 0.40)
+        case .health:            return Color(red: 0.80, green: 0.35, blue: 0.38)
         }
     }
 
     var title: String {
         switch self {
-        case .motion:        return "Motion & Activity"
-        case .location:      return "Location Access"
-        case .sensorKit:     return "Device Sensors"
-        case .notifications: return "Reminders"
-        case .health:        return "Health Data"
+        case .motion:            return "Motion & Activity"
+        case .location:          return "Location Access"
+        case .sensorKit:         return "Device Sensors"
+        case .notifications:     return "Reminders"
+        case .backgroundRefresh: return "Background Refresh"
+        case .health:            return "Health Data"
         }
     }
 
     var headline: String {
         switch self {
-            case .motion:        return "Track your movement patterns"
-            case .location:      return "Understand your daily activity"
-            case .sensorKit:     return "Capture device signals"
-            case .notifications: return "Stay on top of your recovery"
-            case .health:        return "Connect with your health metrics"
+            case .motion:            return "Track your movement patterns"
+            case .location:          return "Understand your daily activity"
+            case .sensorKit:         return "Capture device signals"
+            case .notifications:     return "Stay on top of your recovery"
+            case .backgroundRefresh: return "Keep collecting while you're away"
+            case .health:            return "Connect with your health metrics"
         }
     }
+
+    /// No system prompt exists: the card only sends the patient to Settings.
+    var settingsOnly: Bool { self == .backgroundRefresh }
 
     var explanation: String {
         switch self {
@@ -130,12 +85,25 @@ enum JourneyPermission: CaseIterable, Identifiable {
         
         case .notifications:
             return "We'll send gentle daily reminders for check-ins and surveys so you are always aware of what to expect."
+        case .backgroundRefresh:
+            return "Background App Refresh lets Journey save and send your study data while you're not using the app. Without it, days of data can go missing. Turn it on in Settings › General › Background App Refresh, and make sure Journey is on in \(settingsPath)."
         case .health:
             return "Connecting to Apple Health lets us read step counts, heart rate, sleep and other metrics that paint a fuller picture of your recovery journey. Please turn on every category; the study needs all of them. You can review this anytime in Settings › Health access."
         }
     }
 
-    var buttonLabel: String { "Allow Access" }
+    /// Where to turn it on, starting from the Settings home screen: iOS 26
+    /// ignores the app-settings link and opens Settings at its home page.
+    var settingsPath: String {
+        switch self {
+        case .motion:        return "Settings › Apps › Journey › Motion & Fitness"
+        case .location:      return "Settings › Apps › Journey › Location › Always"
+        case .sensorKit:     return "Settings › Privacy & Security › Research Sensor & Usage Data › Journey"
+        case .notifications: return "Settings › Apps › Journey › Notifications"
+        case .backgroundRefresh: return "Settings › Apps › Journey › Background App Refresh"
+        case .health:        return "the Health app › your profile picture › Apps › Journey"
+        }
+    }
 }
 
 // MARK: - Permissions Flow Coordinator
@@ -144,20 +112,22 @@ struct PermissionsFlowView: View {
 
     @AppStorage("permissionsComplete") private var permissionsComplete = false
 
-    @State private var currentIndex         = 0
-    @State private var showingDeniedAlert   = false
-    @State private var deniedPermissionName = ""
-    @State private var cardAppeared         = false
+    @State private var permissions: [JourneyPermission] = []
+    @State private var currentIndex       = 0
+    @State private var showingDeniedAlert = false
+    @State private var cardAppeared       = false
 
     // Location Always-On state
     @State private var showingAlwaysLocationPrompt = false
-    @State private var locationRequester: LocationPermissionRequester?
+    @State private var locationRequester: LocationPermissionRequester?   // kept alive while a prompt is up
+    // iOS shows the "Change to Always Allow" prompt once per install; after that, Settings.
+    @AppStorage("journey_always_upgrade_asked") private var alwaysUpgradeAsked = false
 
-    @State private var permissions: [JourneyPermission] = []
     private let healthStore     = HKHealthStore()
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var requestInFlight     = false   // a system prompt is up; don't re-check
+    @State private var advancing           = false   // moving to the next card
     @State private var sensorsOff: [SRSensor] = []   // SensorKit card: sensors to turn on in Settings
     @State private var stillOff            = false
     @State private var showingContactAlert = false
@@ -170,17 +140,14 @@ struct PermissionsFlowView: View {
     var previewSensorsOff: [SRSensor]? = nil
     #endif
 
+    /// The card on screen; nil once the flow is done.
+    private var current: JourneyPermission? {
+        permissions.indices.contains(currentIndex) ? permissions[currentIndex] : nil
+    }
+
     var body: some View {
         ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.98, green: 0.95, blue: 0.91),
-                    Color(red: 0.95, green: 0.91, blue: 0.88)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
+            CreamBackground()
 
             VStack(spacing: 0) {
                 progressDots
@@ -190,10 +157,10 @@ struct PermissionsFlowView: View {
                     .padding(.top, 60)
                     .padding(.bottom, 32)
 
-                if currentIndex < permissions.count {
+                if let permission = current {
                     // Scrolls: the SensorKit list can outgrow the screen at large text sizes.
                     ScrollView {
-                        permissionCard(for: permissions[currentIndex])
+                        permissionCard(for: permission)
                             .id(currentIndex)
                             .opacity(cardAppeared ? 1 : 0)
                             .offset(y: cardAppeared ? 0 : 30)
@@ -208,10 +175,8 @@ struct PermissionsFlowView: View {
         }
         .preferredColorScheme(.light)
         .onAppear {
-            // Build the filtered list: only permissions that are not currently granted.
-            // A genuinely fresh device will have all 5; a returning user with some revoked
-            // will see only the cards they still need to grant.
-            permissions = JourneyPermission.allCases.filter { !isAlreadyGranted($0) }
+            // Only the permissions that are off get a card.
+            permissions = JourneyPermission.allCases.filter { !PermissionAudit.isGranted($0) }
             #if DEBUG
             if previewSensorsOff != nil { permissions = [.sensorKit] }
             #endif
@@ -228,25 +193,18 @@ struct PermissionsFlowView: View {
             if phase == .active { recheckCurrentCard() }
         }
         .alert("Permission Required", isPresented: $showingDeniedAlert) {
-            Button("Open Settings") { openAppSettings(for: permissions[currentIndex]) }
+            Button("Open Settings") { openAppSettings(for: current) }
             Button("Not Now", role: .cancel) { }
         } message: {
-            Text("Journey needs \(deniedPermissionName) access to continue. Please enable it in Settings, then return to the app.")
+            Text("Journey needs \(current?.title ?? "") access to continue. Turn it on in \(current?.settingsPath ?? "Settings"), then come back to the app.")
         }
         .sheet(isPresented: $showingAlwaysLocationPrompt) {
             AlwaysLocationPromptView(
-                onOpenSettings: {
-                    // Don't dismiss — sheet stays open so "I've updated it" is still visible
-                    // when the user returns from the Settings app.
-                    openAppSettings()
-                },
-                onCheckAgain: {
-                    if CLLocationManager().authorizationStatus == .authorizedAlways {
-                        showingAlwaysLocationPrompt = false
-                        advanceToNext()
-                    }
-                    // Not Always yet — do nothing; sheet remains for another attempt.
-                }
+                canAskInApp: !alwaysUpgradeAsked,
+                onAskAlways: requestAlwaysUpgrade,
+                // The sheet stays open so "I've updated it" is there on return.
+                onOpenSettings: { openAppSettings() },
+                onCheckAgain: { recheckCurrentCard() }   // closes the sheet once it's Always
             )
             .presentationDetents([.large])
             .presentationCornerRadius(28)
@@ -322,17 +280,25 @@ struct PermissionsFlowView: View {
                         .lineSpacing(4)
                         .padding(.horizontal, 8)
                         .padding(.top, 4)
+                    if permission.settingsOnly && stillOff {
+                        Text("It's still off. Check both switches, then come back.")
+                            .font(.journey(.footnote, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.75, green: 0.25, blue: 0.22))
+                            .multilineTextAlignment(.center)
+                    }
                 }
             }
 
             VStack(spacing: 14) {
-                if showsSensorList(permission) {
+                if showsSensorList(permission) || permission.settingsOnly {
                     primaryButton("Open Settings", color: permission.iconColor) { openAppSettings() }
-                    Button("I've turned them on") { recheckCurrentCard(userTapped: true) }
+                    Button(permission.settingsOnly ? "I've turned it on" : "I've turned them on") {
+                        recheckCurrentCard(userTapped: true)
+                    }
                         .font(.journey(.callout, weight: .semibold))
                         .foregroundStyle(permission.iconColor)
                 } else {
-                    primaryButton(permission.buttonLabel, color: permission.iconColor,
+                    primaryButton("Allow Access", color: permission.iconColor,
                                   action: requestCurrentPermission)
                 }
 
@@ -402,7 +368,7 @@ struct PermissionsFlowView: View {
                 .accessibilityElement(children: .combine)
             }
 
-            Text("The study needs every sensor on. To turn them back on, open Settings › Privacy & Security › Research Sensor & Usage Data › Journey.")
+            Text("The study needs every sensor on. To turn them back on, open \(JourneyPermission.sensorKit.settingsPath).")
                 .font(.journey(.footnote))
                 .foregroundStyle(Color(red: 0.40, green: 0.32, blue: 0.29))
                 .lineSpacing(3)
@@ -422,113 +388,84 @@ struct PermissionsFlowView: View {
         #if DEBUG
         if let previewSensorsOff { sensorsOff = previewSensorsOff; return }
         #endif
-        sensorsOff = SensorKitRegistry.hasUndecidedSensors ? [] : SensorKitRegistry.missingSensors
-    }
-
-    // MARK: - isAlreadyGranted
-    private func isAlreadyGranted(_ permission: JourneyPermission) -> Bool {
-        PermissionAudit.isGranted(permission)
+        sensorsOff = SensorKitSnapshot.current().turnedOff
     }
 
     /// Re-checks the card on screen (back from Settings, or "I've turned them on").
     private func recheckCurrentCard(userTapped: Bool = false) {
-        guard currentIndex < permissions.count, cardAppeared, !requestInFlight else { return }
-        let permission = permissions[currentIndex]
+        guard let permission = current, cardAppeared, !requestInFlight else { return }
         #if DEBUG
         // The simulator reports SensorKit as granted; a preview must stay on the card.
         if previewSensorsOff != nil { stillOff = userTapped; return }
         #endif
         Task {
             if permission == .notifications { await PermissionAudit.syncNotificationsFlag() }
-            guard currentIndex < permissions.count, permissions[currentIndex] == permission else { return }
-            if isAlreadyGranted(permission) {
+            guard !advancing, current == permission else { return }
+            if PermissionAudit.isGranted(permission) {
                 showingDeniedAlert = false
                 showingAlwaysLocationPrompt = false
                 advanceToNext()
-            } else if permission == .sensorKit {
-                refreshSensorKitState()
-                stillOff = userTapped
+            } else {
+                if permission == .sensorKit { refreshSensorKitState() }
+                stillOff = userTapped   // only the SensorKit list and Settings-only cards show it
             }
         }
     }
 
     // MARK: - Request Coordinator
     private func requestCurrentPermission() {
-        guard currentIndex < permissions.count else { return }
-        let permission = permissions[currentIndex]
-
-        if isAlreadyGranted(permission) {
-            advanceToNext()
-            return
-        }
-
-        // If location is WhenInUse (granted but not Always), skip the system dialog
-        // and jump straight to the upgrade-to-Always sheet.
-        if permission == .location && CLLocationManager().authorizationStatus == .authorizedWhenInUse {
-            showingAlwaysLocationPrompt = true
-            return
-        }
+        guard let permission = current, !requestInFlight, !advancing else { return }
+        if PermissionAudit.isGranted(permission) { return advanceToNext() }
 
         requestInFlight = true
         Task {
             let granted: Bool
             switch permission {
-                case .motion:        granted = await requestMotion()
-                case .location:      granted = await requestLocation()
-                case .sensorKit:     granted = await requestSensorKit()
-                case .notifications: granted = await requestNotifications()
-                case .health:        granted = await requestHealth()
+            case .motion:            granted = await requestMotion()
+            case .location:          granted = await requestLocation()
+            case .sensorKit:         granted = await requestSensorKit()
+            case .notifications:     granted = await requestNotifications()
+            case .health:            granted = await requestHealth()
+            case .backgroundRefresh: granted = false   // Settings-only card, never asked here
             }
-            await MainActor.run {
-                requestInFlight = false
-                if granted {
-                    advanceToNext()
-                } else if permission == .location &&
-                          CLLocationManager().authorizationStatus == .authorizedWhenInUse {
-                    // User tapped "Allow While Using App" — upgrade prompt needed.
-                    // Setting state here (on the main actor) is reliable.
-                    showingAlwaysLocationPrompt = true
-                } else if permission == .sensorKit && !SensorKitRegistry.hasUndecidedSensors {
-                    // Some sensors were switched off in the sheet: show which ones.
-                    refreshSensorKitState()
-                } else {
-                    deniedPermissionName = permission.title
-                    showingDeniedAlert = true
-                }
+            requestInFlight = false
+            if granted {
+                advanceToNext()
+            } else if permission == .location, CLLocationManager().authorizationStatus == .authorizedWhenInUse {
+                showingAlwaysLocationPrompt = true   // "While Using" picked (now or earlier): ask for Always
+            } else if permission == .sensorKit, !SensorKitSnapshot.current().hasUndecided {
+                refreshSensorKitState()              // some sensors switched off in the sheet: list them
+            } else {
+                showingDeniedAlert = true
             }
         }
     }
 
     // MARK: - Advance Logic
     private func advanceToNext() {
+        // Once per card: a double-tap or a re-check racing a request must not skip one.
+        guard !advancing else { return }
+        advancing = true
+        let from = currentIndex
         // Only reached once the current permission is on.
-        if currentIndex < permissions.count, permissions[currentIndex] == .sensorKit {
-            PermissionAudit.sensorKitDidBecomeGranted()
-        }
+        if current == .sensorKit { PermissionAudit.sensorKitDidBecomeGranted() }
         cardAppeared = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            var next = currentIndex + 1
-            // Safety skip: if a permission became granted mid-flow (e.g. the user
-            // already granted it in another path), skip it so we don't show a
-            // redundant card.
-            while next < permissions.count && isAlreadyGranted(permissions[next]) {
-                next += 1
-            }
-            if next >= permissions.count {
-                permissionsComplete = true
-                onComplete()
-            } else {
+            defer { advancing = false }
+            // Skip any later card whose permission came on meanwhile.
+            if let next = (from + 1 ..< permissions.count).first(where: { !PermissionAudit.isGranted(permissions[$0]) }) {
                 currentIndex = next
                 triggerCardAppear()
+            } else {
+                permissionsComplete = true
+                onComplete()
             }
         }
     }
 
     private func triggerCardAppear() {
         stillOff = false
-        if currentIndex < permissions.count, permissions[currentIndex] == .sensorKit {
-            refreshSensorKitState()
-        }
+        if current == .sensorKit { refreshSensorKitState() }
         cardAppeared = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             cardAppeared = true
@@ -537,46 +474,39 @@ struct PermissionsFlowView: View {
 
     // MARK: - Permission Handlers
 
-    /// Motion — triggers system dialog via startActivityUpdates.
-    /// Simulator has no motion hardware — returns true gracefully.
+    /// Motion — a history query shows the system dialog, and its handler runs
+    /// only once the dialog is answered (a fixed wait raised a false "denied"
+    /// alert when the patient took longer). Simulator has no motion hardware.
     private func requestMotion() async -> Bool {
-        await withCheckedContinuation { continuation in
-            guard CMMotionActivityManager.isActivityAvailable() else {
-                continuation.resume(returning: true)
-                return
-            }
+        guard CMMotionActivityManager.isActivityAvailable() else { return true }
+        guard CMMotionActivityManager.authorizationStatus() == .notDetermined else {
+            return CMMotionActivityManager.authorizationStatus() == .authorized
+        }
+        return await withCheckedContinuation { continuation in
             let manager = CMMotionActivityManager()
-            manager.startActivityUpdates(to: .main) { _ in }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                manager.stopActivityUpdates()
-                let status = CMMotionActivityManager.authorizationStatus()
-                continuation.resume(returning: status == .authorized)
+            let now = Date()
+            manager.queryActivityStarting(from: now, to: now, to: .main) { _, _ in
+                _ = manager   // keep the manager alive until the dialog is answered
+                continuation.resume(returning: CMMotionActivityManager.authorizationStatus() == .authorized)
             }
         }
     }
 
-    /// Location — requires authorizedAlways (not WhenInUse).
-    /// For .notDetermined status, requests WhenInUse (NOT Always) so that iOS
-    /// reports a truthful status after the dialog: the user always lands in
-    /// WhenInUse, which triggers AlwaysLocationPromptView in requestCurrentPermission().
-    /// Requesting Always from .notDetermined yields provisional Always — iOS reports
-    /// .authorizedAlways even when the user picked "While Using App" — which previously
-    /// caused the upgrade sheet to be skipped entirely.
-    /// Denied is handled by requestCurrentPermission() after this returns false.
+    /// Location needs Always. From not-determined this asks for While Using, never
+    /// Always: asking for Always there grants *provisional* Always, which skips the
+    /// upgrade sheet and silently drops back later. While Using then opens the
+    /// AlwaysLocationPromptView (requestCurrentPermission).
     private func requestLocation() async -> Bool {
-        let status = CLLocationManager().authorizationStatus
-        if status == .authorizedAlways  { return true  }
-        if status != .notDetermined     { return false } // denied/restricted/WhenInUse
-
-        // .notDetermined — trigger the iOS dialog and wait for the response.
+        guard CLLocationManager().authorizationStatus == .notDetermined else {
+            return PermissionAudit.isGranted(.location)
+        }
         return await withCheckedContinuation { cont in
-            let requester = LocationPermissionRequester { _ in
-                self.locationRequester = nil
-                // Resume based on the actual status now that the dialog was answered.
-                cont.resume(returning: CLLocationManager().authorizationStatus == .authorizedAlways)
-            }
+            let requester = LocationPermissionRequester()
             locationRequester = requester
-            requester.request()
+            requester.request(always: false) {
+                locationRequester = nil
+                cont.resume(returning: PermissionAudit.isGranted(.location))
+            }
         }
     }
 
@@ -592,18 +522,16 @@ struct PermissionsFlowView: View {
         return await withCheckedContinuation { continuation in
             SensorKitRegistry.requestAuthorization { error in
                 DispatchQueue.main.async {
-                    // 8201 = nothing left to ask; not a failure.
-                    let nsError = error as NSError?
-                    let answered = error == nil || (nsError?.domain == "SRErrorDomain" && nsError?.code == 8201)
-                    if let error, !answered {
-                        print("SensorKit auth error: \(error)")
-                        Logger.shared.append("SensorKit auth error: \(error)")
+                    // Mash's standalone readers gate on this flag; an error leaves it alone.
+                    if let flag = PermissionAudit.sensorKitFlag(afterRequestError: error) {
+                        UserDefaults.standard.set(flag.rawValue, forKey: PermissionAudit.sensorKitFlagKey)
+                    } else if let error {
+                        PermissionAudit.log("SensorKit auth error (flag kept): \(error)")
                     }
-                    // Mash's standalone readers gate on this flag.
-                    let status: SRAuthorizationStatus = answered ? .authorized : .denied
-                    UserDefaults.standard.set(status.rawValue, forKey: PermissionAudit.sensorKitFlagKey)
 
-                    let granted = SensorKitRegistry.missingSensors.isEmpty
+                    let snapshot = SensorKitSnapshot.current()
+                    if !snapshot.allOn { PermissionAudit.log(snapshot.summary) }
+                    let granted = snapshot.allOn
                     // Record what was allowed while the card waits for the rest.
                     if !granted { SensorKitRegistry.startAllRecording(checkAuthorization: true) }
                     continuation.resume(returning: granted)
@@ -613,70 +541,44 @@ struct PermissionsFlowView: View {
         #endif
     }
 
-    /// Notifications — requests alert, sound, badge.
-    /// If already authorized, advances without re-prompting.
-    /// If denied, shows the denied alert with Settings deeplink.
+    /// Notifications — only a never-asked status can show the prompt; the
+    /// sync flag (PermissionAudit) is refreshed either way.
     private func requestNotifications() async -> Bool {
         let center = UNUserNotificationCenter.current()
-        let settings = await center.notificationSettings()
+        if await center.notificationSettings().authorizationStatus == .notDetermined,
+           (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) == true {
+            UIApplication.shared.registerForRemoteNotifications()
+        }
+        await PermissionAudit.syncNotificationsFlag()
+        return PermissionAudit.isGranted(.notifications)
+    }
 
-        switch settings.authorizationStatus {
-        case .authorized, .provisional:
-            UserDefaults.standard.set(true, forKey: "journey_notifications_authorized")
+    /// Health — Apple's sheet. It succeeds whatever the patient picks (read
+    /// denials are hidden), so only an error counts as not granted.
+    private func requestHealth() async -> Bool {
+        guard HKHealthStore.isHealthDataAvailable() else { return false }
+        do {
+            try await healthStore.requestAuthorization(toShare: [], read: PermissionAudit.healthReadTypes)
             return true
-        case .denied:
+        } catch {
+            PermissionAudit.log("HealthKit auth error: \(error)")
             return false
-        default:
-            return await withCheckedContinuation { continuation in
-                center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
-                    if granted {
-                        DispatchQueue.main.async {
-                            UIApplication.shared.registerForRemoteNotifications()
-                            UserDefaults.standard.set(true, forKey: "journey_notifications_authorized")
-                        }
-                    }
-                    continuation.resume(returning: granted)
-                }
-            }
         }
     }
 
-    /// Health — triggers Apple's HealthKit permission sheet.
-    /// Placed last — it's the most overwhelming prompt.
-    /// HealthKit always calls completion with success=true from app's perspective.
-    private func requestHealth() async -> Bool {
-        guard HKHealthStore.isHealthDataAvailable() else { return false }
-
-        let readTypes: Set<HKObjectType> = [
-            HKObjectType.quantityType(forIdentifier: .stepCount)!,
-            HKObjectType.quantityType(forIdentifier: .heartRate)!,
-            HKObjectType.quantityType(forIdentifier: .distanceWalkingRunning)!,
-            HKObjectType.quantityType(forIdentifier: .activeEnergyBurned)!,
-            HKObjectType.quantityType(forIdentifier: .flightsClimbed)!,
-            HKObjectType.quantityType(forIdentifier: .heartRateVariabilitySDNN)!,
-            HKObjectType.quantityType(forIdentifier: .oxygenSaturation)!,
-            HKObjectType.categoryType(forIdentifier: .sleepAnalysis)!
-        ]
-
-        return await withCheckedContinuation { continuation in
-            healthStore.requestAuthorization(toShare: nil, read: readTypes) { success, error in
-                if let error = error {
-                    print("HealthKit auth error: \(error)")
-                }
-                continuation.resume(returning: success)
-            }
-        }
+    /// From While Using, iOS can show its own "Change to Always Allow" prompt, so
+    /// no trip to Settings is needed. Re-checks as soon as the answer lands.
+    private func requestAlwaysUpgrade() {
+        alwaysUpgradeAsked = true
+        let requester = LocationPermissionRequester()
+        locationRequester = requester
+        requester.request(always: true) { recheckCurrentCard() }
     }
 
     private func openAppSettings(for permission: JourneyPermission? = nil) {
-        let urlString: String
-        if #available(iOS 16.0, *), permission == .notifications {
-            urlString = UIApplication.openNotificationSettingsURLString
-        } else {
-            urlString = UIApplication.openSettingsURLString
-        }
-        guard let url = URL(string: urlString) else { return }
-        UIApplication.shared.open(url)
+        let link = permission == .notifications ? UIApplication.openNotificationSettingsURLString
+                                                : UIApplication.openSettingsURLString
+        if let url = URL(string: link) { UIApplication.shared.open(url) }
     }
 }
 
@@ -698,20 +600,14 @@ struct PermissionsFlowView: View {
 // MARK: - Always Location Prompt View
 
 struct AlwaysLocationPromptView: View {
+    var canAskInApp:    Bool          // iOS's own upgrade prompt is still available
+    var onAskAlways:    () -> Void
     var onOpenSettings: () -> Void
     var onCheckAgain:   () -> Void
 
     var body: some View {
         ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.98, green: 0.95, blue: 0.91),
-                    Color(red: 0.95, green: 0.91, blue: 0.88)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
+            CreamBackground()
 
             VStack(spacing: 28) {
                 ZStack {
@@ -751,18 +647,24 @@ struct AlwaysLocationPromptView: View {
                         .padding(.horizontal, 8)
                 }
 
+                // Settings opens at its home page on iOS 26, so the steps start there.
                 VStack(alignment: .leading, spacing: 10) {
-                    instructionStep(number: "1", text: "Tap \"Open Settings\" below")
-                    instructionStep(number: "2", text: "Tap \"Location\"")
-                    instructionStep(number: "3", text: "Select \"Always\"")
-                    instructionStep(number: "4", text: "Come back and tap \"I've updated it\"")
+                    if canAskInApp {
+                        instructionStep(number: "1", text: "Tap \"Change to Always\" below")
+                        instructionStep(number: "2", text: "Choose \"Change to Always Allow\"")
+                    } else {
+                        instructionStep(number: "1", text: "Tap \"Open Settings\" below")
+                        instructionStep(number: "2", text: "Tap \"Apps\", then \"Journey\"")
+                        instructionStep(number: "3", text: "Tap \"Location\", then \"Always\"")
+                        instructionStep(number: "4", text: "Come back to Journey")
+                    }
                 }
                 .padding(16)
                 .background(RoundedRectangle(cornerRadius: 16).fill(Color.white.opacity(0.6)))
 
                 VStack(spacing: 10) {
-                    Button(action: onOpenSettings) {
-                        Text("Open Settings")
+                    Button(action: canAskInApp ? onAskAlways : onOpenSettings) {
+                        Text(canAskInApp ? "Change to Always" : "Open Settings")
                             .font(.journey(.body, weight: .semibold))
                             .foregroundStyle(.white)
                             .frame(maxWidth: .infinity)
@@ -781,16 +683,18 @@ struct AlwaysLocationPromptView: View {
                             .shadow(color: Color(red: 0.42, green: 0.62, blue: 0.55).opacity(0.35), radius: 10, y: 5)
                     }
 
-                    Button(action: onCheckAgain) {
-                        Text("I've updated it")
-                            .font(.journey(.callout, weight: .medium))
-                            .foregroundStyle(Color(red: 0.42, green: 0.62, blue: 0.55))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
-                            .background(
-                                RoundedRectangle(cornerRadius: 16)
-                                    .fill(Color(red: 0.42, green: 0.62, blue: 0.55).opacity(0.10))
-                            )
+                    if !canAskInApp {
+                        Button(action: onCheckAgain) {
+                            Text("I've updated it")
+                                .font(.journey(.callout, weight: .medium))
+                                .foregroundStyle(Color(red: 0.42, green: 0.62, blue: 0.55))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 16)
+                                        .fill(Color(red: 0.42, green: 0.62, blue: 0.55).opacity(0.10))
+                                )
+                        }
                     }
                 }
             }
@@ -817,58 +721,36 @@ struct AlwaysLocationPromptView: View {
     }
 }
 
+/// The warm gradient behind the cards and the Always-location sheet.
+private struct CreamBackground: View {
+    var body: some View {
+        LinearGradient(colors: [Color(red: 0.98, green: 0.95, blue: 0.91),
+                                Color(red: 0.95, green: 0.91, blue: 0.88)],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+            .ignoresSafeArea()
+    }
+}
+
 // MARK: - Location Permission Requester
 
-class LocationPermissionRequester: NSObject, CLLocationManagerDelegate {
-    private let manager:    CLLocationManager
-    private var completion: ((Bool) -> Void)?
-    private var resumed   = false
+/// Shows one iOS location prompt and calls back once, when the answer changes the
+/// status. Keep it alive (the manager is its delegate) until then. Keeping
+/// "While Using" on the Always upgrade changes nothing, so no call back.
+final class LocationPermissionRequester: NSObject, CLLocationManagerDelegate {
+    private let manager = CLLocationManager()
+    private var startStatus = CLAuthorizationStatus.notDetermined
+    private var completion: (() -> Void)?
 
-    init(completion: @escaping (Bool) -> Void) {
-        self.manager    = CLLocationManager()
+    func request(always: Bool, completion: @escaping () -> Void) {
         self.completion = completion
-        super.init()
-        self.manager.delegate = self
-    }
-
-    func request() {
-        DispatchQueue.main.async {
-            let status = self.manager.authorizationStatus
-            switch status {
-            case .authorizedAlways:
-                self.resume(true)
-            case .authorizedWhenInUse:
-                self.resume(true)
-            case .denied, .restricted:
-                self.resume(false)
-            case .notDetermined:
-                // Request WhenInUse (not Always) so iOS reports a truthful status.
-                // Requesting Always from .notDetermined yields provisional Always —
-                // authorizationStatus reports .authorizedAlways even when the user
-                // picked "Allow While Using App" — which skipped AlwaysLocationPromptView.
-                // With WhenInUse, the user always lands in .authorizedWhenInUse, which
-                // requestCurrentPermission() detects and routes through the upgrade sheet.
-                // The sheet's "I've updated it" check (== .authorizedAlways) is then only
-                // satisfied by a real Settings change.
-                self.manager.requestWhenInUseAuthorization()
-            @unknown default:
-                self.resume(false)
-            }
-        }
+        startStatus = manager.authorizationStatus
+        manager.delegate = self   // iOS calls back right away with the unchanged status
+        if always { manager.requestAlwaysAuthorization() } else { manager.requestWhenInUseAuthorization() }
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        DispatchQueue.main.async {
-            let status = manager.authorizationStatus
-            guard status != .notDetermined else { return }
-            self.resume(status == .authorizedWhenInUse || status == .authorizedAlways)
-        }
-    }
-
-    private func resume(_ granted: Bool) {
-        guard !resumed else { return }
-        resumed = true
-        completion?(granted)
+        guard manager.authorizationStatus != startStatus else { return }
+        completion?()
         completion = nil
     }
 }

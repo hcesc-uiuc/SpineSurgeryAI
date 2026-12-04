@@ -62,42 +62,32 @@ enum SensorKitRegistry {
     }
 
     // Sensors added after onboarding, or turned off in Settings, are
-    // caught by PermissionAudit, which re-shows the SensorKit card.
+    // caught by PermissionAudit (SensorKitSnapshot), which re-shows the SensorKit card.
 
-    /// Required sensors that are not currently authorized. Fresh readers, so a
-    /// change made in Settings is seen right away.
-    static var missingSensors: [SRSensor] {
-        #if targetEnvironment(simulator)
-        return []
-        #else
-        return sensors.filter { SRSensorReader(sensor: $0).authorizationStatus != .authorized }
-        #endif
+    /// Every reader: the registry ones plus the legacy standalone ones.
+    private static var allReaders: [any SensorKitRecording] {
+        all + [SensorKitAccelerometerFetcher.shared, SensorKitPPGFetcher.shared,
+               SensorKitAmbientLightFetcher.shared, SensorKitDeviceUsageFetcher.shared,
+               SensorKitWristTemperatureFetcher.shared, SensorKitHeartRateFetcher.shared]
     }
 
-    /// True when some required sensor was never asked about, so the system
-    /// sheet can still be shown for it.
-    static var hasUndecidedSensors: Bool {
-        sensors.contains { SRSensorReader(sensor: $0).authorizationStatus == .notDetermined }
-    }
-
-    /// Starts every reader: the registry ones plus the legacy standalone ones.
     static func startAllRecording(checkAuthorization: Bool) {
-        if checkAuthorization {
-            all.forEach { $0.startRecordingWithAuthorizationCheck() }
-            SensorKitAccelerometerFetcher.shared.startRecordingWithAuthorizationCheck()
-            SensorKitPPGFetcher.shared.startRecordingWithAuthorizationCheck()
-            SensorKitAmbientLightFetcher.shared.startRecordingWithAuthorizationCheck()
-            SensorKitDeviceUsageFetcher.shared.startRecordingWithAuthorizationCheck()
-            SensorKitWristTemperatureFetcher.shared.startRecordingWithAuthorizationCheck()
-            SensorKitHeartRateFetcher.shared.startRecordingWithAuthorizationCheck()
-        } else {
-            all.forEach { $0.startRecording() }
-            SensorKitAccelerometerFetcher.shared.startRecording()
-            SensorKitPPGFetcher.shared.startRecording()
-            SensorKitAmbientLightFetcher.shared.startRecording()
-            SensorKitDeviceUsageFetcher.shared.startRecording()
-            SensorKitWristTemperatureFetcher.shared.startRecording()
-            SensorKitHeartRateFetcher.shared.startRecording()
+        for reader in allReaders {
+            if checkAuthorization { reader.startRecordingWithAuthorizationCheck() } else { reader.startRecording() }
         }
     }
 }
+
+/// What the registry and the legacy standalone fetchers have in common.
+protocol SensorKitRecording {
+    func startRecording()
+    func startRecordingWithAuthorizationCheck()
+}
+
+extension SensorKitFetcher: SensorKitRecording {}
+extension SensorKitAccelerometerFetcher: SensorKitRecording {}
+extension SensorKitPPGFetcher: SensorKitRecording {}
+extension SensorKitAmbientLightFetcher: SensorKitRecording {}
+extension SensorKitDeviceUsageFetcher: SensorKitRecording {}
+extension SensorKitWristTemperatureFetcher: SensorKitRecording {}
+extension SensorKitHeartRateFetcher: SensorKitRecording {}

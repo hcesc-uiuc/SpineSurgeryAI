@@ -36,6 +36,11 @@ enum ParticipantID {
         UserDefaults.standard.set(hash(appleUserID), forKey: storageKey)
     }
 
+    /// False after a reinstall: UserDefaults is deleted with the app, the Keychain isn't.
+    static var isStored: Bool {
+        UserDefaults.standard.string(forKey: storageKey) != nil
+    }
+
     /// The current participant hash, or a neutral placeholder if login has
     /// not happened yet. Read by all upload paths.
     static var current: String {
