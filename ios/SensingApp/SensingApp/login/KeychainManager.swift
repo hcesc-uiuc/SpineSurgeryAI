@@ -70,15 +70,24 @@ class KeychainManager {
     // kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly ensures the item is
     // readable after the first device unlock (required for background token
     // refresh) while never leaving the device via iCloud or encrypted backups.
+    //
+    // The delete matches on class + account only. It used to include the value
+    // and accessibility, so an item saved by an older build (AfterFirstUnlock,
+    // before Jun 19 2026) was never deleted, the add failed as a duplicate, and
+    // every new token was silently dropped.
     func save(key: String, data: Data) {
-        let query: [CFString: Any] = [
+        delete(key: key)
+        let item: [CFString: Any] = [
             kSecClass:          kSecClassGenericPassword,
             kSecAttrAccount:    key,
             kSecValueData:      data,
             kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly  // ← background refresh; ThisDeviceOnly = never restored to another device via backup
         ]
-        SecItemDelete(query as CFDictionary)
-        SecItemAdd(query as CFDictionary, nil)
+        let status = SecItemAdd(item as CFDictionary, nil)
+        if status != errSecSuccess {
+            print("Keychain: saving \(key) failed (\(status))")
+            Logger.shared.append("Keychain: saving \(key) failed (\(status))")
+        }
     }
 
     // MARK: - Read

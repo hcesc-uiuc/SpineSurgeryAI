@@ -152,9 +152,30 @@ class SecureAuthManager: ObservableObject {
             isAuthenticated = UserDefaults.standard.bool(forKey: "demo_session_active")
             return
         }
-        if KeychainManager.shared.read(key: refreshTokenKey) != nil {
-            Task { await silentRefresh() }
+        restoreSession()
+        // Launched in the background before the first unlock, the Keychain is
+        // unreadable; restore once it opens instead of staying signed out.
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.restoreSession() }
         }
+    }
+
+    /// A stored refresh token means signed in, before any network call: only the
+    /// server rejecting it ends the session (see silentRefresh).
+    private func restoreSession() {
+        guard !isAuthenticated, readToken(key: refreshTokenKey) != nil else { return }
+        // Reinstall: the token survived but the participant hash didn't, and only
+        // login() makes it. Sign in again rather than upload as "unidentified".
+        guard ParticipantID.isStored else {
+            Self.log("Auth: stored session but no participant ID (reinstall), signing out")
+            clearTokens()
+            return
+        }
+        isAuthenticated = true
+        Task { await silentRefresh() }
     }
 
     // MARK: - Login (Apple Sign In)
@@ -224,52 +245,69 @@ class SecureAuthManager: ObservableObject {
     // Exchanges the stored refresh token for a new access token.
     // Called on app launch (init) and on 401 inside authenticatedRequest().
     //
-    // 401 → session fully dead → clear tokens, force login
-    // Any other failure → same result (conservative — avoids stale state)
+    // 400/401 → the server rejected the refresh token → clear tokens, force login.
+    // Offline, timeout, 5xx, unreadable body → keep the session and try again
+    // later: logging out on those signed participants out at random, and nobody
+    // noticed until they opened the app (no check-ins meanwhile).
     //
     // Note: per the backend spec, only the access token is rotated on refresh.
     // The refresh token stays the same until logout or expiry (365 days).
-    func silentRefresh() async {
+    //
+    // Returns true only when a new access token was stored.
+    @discardableResult
+    func silentRefresh() async -> Bool {
         guard let refreshToken = readToken(key: refreshTokenKey) else {
             isAuthenticated = false
-            return
+            return false
         }
 
         isRefreshing = true
         defer { isRefreshing = false }
 
-        guard let url = URL(string: "\(baseURL)/auth/refresh") else { return }
+        guard let url = URL(string: "\(baseURL)/auth/refresh") else { return false }
         var request        = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 15
         request.httpBody = try? JSONEncoder().encode(["refresh_token": refreshToken])
 
-        guard
-            let (data, response) = try? await session.data(for: request),
-            let http = response as? HTTPURLResponse
-        else {
-            clearTokens()
-            isAuthenticated = false
-            return
+        let data: Data
+        let http: HTTPURLResponse
+        do {
+            let (body, response) = try await session.data(for: request)
+            guard let r = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            (data, http) = (body, r)
+        } catch {
+            Self.log("Auth: refresh failed (\(error.localizedDescription)), staying signed in")
+            return false
         }
 
         switch http.statusCode {
         case 200:
             guard let refreshed = try? JSONDecoder().decode(RefreshTokenResponse.self, from: data) else {
-                clearTokens()
-                isAuthenticated = false
-                return
+                Self.log("Auth: refresh response unreadable, staying signed in")
+                return false
             }
             // Only replace the access token — refresh token is unchanged
             KeychainManager.shared.save(key: accessTokenKey, data: Data(refreshed.accessToken.utf8))
             isAuthenticated = true
+            return true
 
-        default:
-            // 401 invalid_grant or any other failure — session is dead
+        case 400, 401:
+            Self.log("Auth: refresh rejected (HTTP \(http.statusCode)), signing out")
             clearTokens()
             isAuthenticated = false
+            return false
+
+        default:
+            Self.log("Auth: refresh got HTTP \(http.statusCode), staying signed in")
+            return false
         }
+    }
+
+    private static func log(_ line: String) {
+        print(line)
+        Logger.shared.append(line)
     }
 
     // MARK: - Authenticated Request Helper
@@ -293,7 +331,8 @@ class SecureAuthManager: ObservableObject {
     func authenticatedRequest(
         endpoint: String,
         method: String = "GET",
-        body: [String: Any]? = nil
+        body: [String: Any]? = nil,
+        allowRetry: Bool = true
     ) async throws -> Data {
 
         // ── DEMO MODE: skip auth, send request without Bearer token ──
@@ -351,13 +390,10 @@ class SecureAuthManager: ObservableObject {
                 throw AuthError.tokenExpired
             }
 
-            // token_expired or invalid_token → attempt silent refresh then retry once
-            await silentRefresh()
-            guard isAuthenticated else { throw AuthError.tokenExpired }
-
-            // Retry with fresh token — will not recurse again because
-            // silentRefresh sets isAuthenticated = false on any failure
-            return try await authenticatedRequest(endpoint: endpoint, method: method, body: body)
+            // token_expired or invalid_token → refresh, then retry exactly once.
+            // A refresh that failed offline keeps the session but can't retry.
+            guard allowRetry, await silentRefresh() else { throw AuthError.tokenExpired }
+            return try await authenticatedRequest(endpoint: endpoint, method: method, body: body, allowRetry: false)
 
         default:
             throw AuthError.serverError(http.statusCode)

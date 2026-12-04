@@ -5,58 +5,21 @@
 
 import SwiftUI
 import AuthenticationServices
-import CoreMotion
-import CoreLocation
-import UserNotifications
-import HealthKit
-import SensorKit
 
 // ============================================================
 // MARK: - AuthLoginView Documentation
 // ============================================================
 //
-// PURPOSE:
-// The root authentication view for the Journey app. Handles:
-//   1. Detecting fresh installs and resetting permissions state
-//   2. Auditing all 5 required permissions on every launch
-//   3. Showing the login screen when not authenticated
-//   4. Routing to PermissionsFlowView if any permission is missing
-//   5. Routing to MainAppView once authenticated and all permissions granted
+// Root view: login screen → PermissionsFlowView (anything off) → MainAppView.
 //
-// NAVIGATION FLOW:
+// Once per launch, before the first frame (init): detectReinstall() resets
+// permissionsComplete on a fresh install (Keychain sentinel), then
+// PermissionAudit.audit re-checks every permission and resets it if anything
+// is off. Signing in again in the same launch re-audits; MainAppView re-audits
+// on every foreground.
 //
-//   App Launch
-//       └── AuthLoginView.onAppear
-//             ├── detectReinstall()   — clears stale UserDefaults on fresh install
-//             └── auditPermissions()  — re-checks all 5 permissions every launch
-//                   └── if any missing → permissionsComplete = false
-//
-//       └── AuthLoginView body
-//             ├── isAuthenticated = false → loginScreen
-//             └── isAuthenticated = true
-//                   ├── permissionsComplete = false → PermissionsFlowView
-//                   └── permissionsComplete = true  → MainAppView
-//
-// REINSTALL DETECTION:
-//   UserDefaults (AppStorage) can survive app deletion on some devices.
-//   Keychain IS reliably cleared on uninstall — we use a Keychain sentinel
-//   to detect fresh installs and reset permissionsComplete accordingly.
-//
-// PERMISSION AUDIT:
-//   Checks all 5 permissions: Motion, Location (Always), SensorKit,
-//   Notifications, Health. If any are missing → permissionsComplete = false.
-//   Real-time mid-session revocation is handled by MainAppView via scenePhase.
-//
-// NOTIFICATION CONFLICT:
-//   AppDelegate.registerForPushNotifications() must NOT call
-//   UNUserNotificationCenter.requestAuthorization() — doing so causes
-//   iOS to silently skip the prompt in PermissionsFlowView.
-//   Remove that call from AppDelegate, keep only registerForRemoteNotifications().
-//
-// SIMULATOR NOTE:
-//   SensorKit cannot be authorized on the iOS simulator. All SensorKit
-//   checks are guarded with #if targetEnvironment(simulator) and return
-//   true automatically so the audit does not block the flow on simulator.
+// AppDelegate must NOT call UNUserNotificationCenter.requestAuthorization():
+// iOS shows that prompt once per install, and it belongs to the card.
 //
 // ============================================================
 
@@ -80,18 +43,24 @@ struct AuthLoginView: View {
     private let logos   = ["uiuclogo", "uiclogo", "upennlogo", "osflogo"]
     private let columns = [GridItem(.flexible()), GridItem(.flexible())]
 
-    private let installSentinelKey = "journey_install_sentinel"
+    private static let installSentinelKey = "journey_install_sentinel"
 
     // MARK: - Body
     var body: some View {
-        if authManager.isAuthenticated {
-            if permissionsComplete {
-                MainAppView()
+        Group {
+            if authManager.isAuthenticated {
+                if permissionsComplete {
+                    MainAppView()
+                } else {
+                    PermissionsFlowView(onComplete: {})
+                }
             } else {
-                PermissionsFlowView(onComplete: {})
+                loginScreen
             }
-        } else {
-            loginScreen
+        }
+        // Signing in again in the same launch re-checks before MainAppView stays up.
+        .onChange(of: authManager.isAuthenticated) { _, signedIn in
+            if signedIn { Self.auditPermissions() }
         }
     }
 
@@ -262,19 +231,28 @@ struct AuthLoginView: View {
                 }
             }
         }
-        .onAppear {
-            appeared = true
-            detectReinstall()     // must run before auditPermissions
-            auditPermissions()
-        }
+        .onAppear { appeared = true }
         .animation(.default, value: errorMessage)
     }
 
+    // MARK: - Launch checks
+    // Once per launch, before the first frame: a signed-in launch never shows
+    // the login screen, and a revoked permission must not flash MainAppView
+    // (it starts collection and Health queries on appear).
+    private static var didRunLaunchChecks = false
+
+    init() {
+        guard !Self.didRunLaunchChecks else { return }
+        Self.didRunLaunchChecks = true
+        Self.detectReinstall()     // must run before the audit
+        Self.auditPermissions()
+    }
+
     // MARK: - Reinstall Detection
-    private func detectReinstall() {
+    private static func detectReinstall() {
         let sentinel = KeychainManager.shared.read(key: installSentinelKey)
         if sentinel == nil {
-            permissionsComplete = false
+            UserDefaults.standard.set(false, forKey: "permissionsComplete")
             KeychainManager.shared.save(
                 key:  installSentinelKey,
                 data: Data("installed".utf8)
@@ -283,56 +261,10 @@ struct AuthLoginView: View {
     }
 
     // MARK: - Permission Audit
-    //
-    // Checks all 5 required permissions on every launch.
-    // Any missing permission resets permissionsComplete = false.
-    //
-    // HEALTH FIX: Uses actual authorizationStatus for stepCount rather than
-    // isHealthDataAvailable() which is always true on a real device.
-    //
-    // SENSORKIT: Skipped on simulator — cannot be authorized there.
-    private func auditPermissions() {
-        // Sync checks
-        // Motion: if hardware unavailable (simulator), treat as granted — mirrors requestMotion().
-        let motionOK   = !CMMotionActivityManager.isActivityAvailable() ||
-                         CMMotionActivityManager.authorizationStatus() == .authorized
-        let locationOK = CLLocationManager().authorizationStatus == .authorizedAlways
-
-        // Health — check actual authorization status, not just device availability
-        var healthOK = false
-        if HKHealthStore.isHealthDataAvailable() {
-            let store    = HKHealthStore()
-            let stepType = HKObjectType.quantityType(forIdentifier: .stepCount)!
-            healthOK     = store.authorizationStatus(for: stepType) != .notDetermined
-        }
-
-        if !motionOK || !locationOK || !healthOK {
-            permissionsComplete = false
-            // Don't return — the Task below must always run to keep the
-            // notifications flag in sync so PermissionsFlowView skips
-            // already-granted cards correctly.
-        }
-
-        // Async checks — SensorKit and Notifications
-        Task {
-            // SensorKit — not available on simulator, skip gracefully
-            #if targetEnvironment(simulator)
-            let sensorKitOK = true
-            #else
-            let sensorReader = SRSensorReader(sensor: .ambientLightSensor)
-            let sensorKitOK  = sensorReader.authorizationStatus == .authorized
-            #endif
-
-            // Notifications — sync the UserDefaults flag so PermissionsFlowView
-            // only shows the notifications card when it's actually revoked.
-            let settings        = await UNUserNotificationCenter.current().notificationSettings()
-            let notificationsOK = settings.authorizationStatus == .authorized
-            UserDefaults.standard.set(notificationsOK, forKey: "journey_notifications_authorized")
-
-            if !sensorKitOK || !notificationsOK {
-                await MainActor.run { permissionsComplete = false }
-            }
-        }
+    // Re-checks every permission (PermissionAudit). Anything off resets
+    // permissionsComplete, which routes back to its card.
+    private static func auditPermissions() {
+        PermissionAudit.audit { UserDefaults.standard.set(false, forKey: "permissionsComplete") }
     }
 
     // MARK: - Apple Sign In Handler

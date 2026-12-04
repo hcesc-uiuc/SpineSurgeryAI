@@ -62,19 +62,33 @@ enum SensorKitRegistry {
         }
     }
 
-    /// For participants who authorized SensorKit before a sensor was added:
-    /// asks again only if they finished SensorKit onboarding and some registry
-    /// sensor has never been decided. Participants still onboarding are left
-    /// to PermissionsFlowView.
-    static func requestMissingAuthorizationIfNeeded() {
-        let onboarded = SRAuthorizationStatus(
-            rawValue: UserDefaults.standard.integer(forKey: "sk_authorization_status")) == .authorized
-        guard onboarded else { return }
-        let undecided = all.filter { $0.authorizationStatus == .notDetermined }
-        guard !undecided.isEmpty else { return }
-        print("SensorKit: \(undecided.count) sensor(s) not yet authorized, requesting")
-        requestAuthorization { _ in
-            all.forEach { $0.startRecordingWithAuthorizationCheck() }
+    // Sensors added after onboarding, or turned off in Settings, are
+    // caught by PermissionAudit (SensorKitSnapshot), which re-shows the SensorKit card.
+
+    /// Every reader: the registry ones plus the legacy standalone ones.
+    private static var allReaders: [any SensorKitRecording] {
+        all + [SensorKitAccelerometerFetcher.shared, SensorKitPPGFetcher.shared,
+               SensorKitAmbientLightFetcher.shared, SensorKitDeviceUsageFetcher.shared,
+               SensorKitWristTemperatureFetcher.shared, SensorKitHeartRateFetcher.shared]
+    }
+
+    static func startAllRecording(checkAuthorization: Bool) {
+        for reader in allReaders {
+            if checkAuthorization { reader.startRecordingWithAuthorizationCheck() } else { reader.startRecording() }
         }
     }
 }
+
+/// What the registry and the legacy standalone fetchers have in common.
+protocol SensorKitRecording {
+    func startRecording()
+    func startRecordingWithAuthorizationCheck()
+}
+
+extension SensorKitFetcher: SensorKitRecording {}
+extension SensorKitAccelerometerFetcher: SensorKitRecording {}
+extension SensorKitPPGFetcher: SensorKitRecording {}
+extension SensorKitAmbientLightFetcher: SensorKitRecording {}
+extension SensorKitDeviceUsageFetcher: SensorKitRecording {}
+extension SensorKitWristTemperatureFetcher: SensorKitRecording {}
+extension SensorKitHeartRateFetcher: SensorKitRecording {}
