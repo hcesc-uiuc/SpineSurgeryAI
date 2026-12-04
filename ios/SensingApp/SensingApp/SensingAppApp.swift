@@ -13,6 +13,20 @@ import FirebaseCore
 struct SensingAppApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var appState = AppState()
+    
+    // This call starts location tracking after checking
+    // authorization
+    //
+    //    App launches
+    //      └─ SensingAppApp body evaluated
+    //           └─ @StateObject var locationManager = AdaptiveLocationManager.shared
+    //                └─ AdaptiveLocationManager.init()
+    //                     └─ locationManager.delegate = self
+    //                          └─ iOS calls locationManagerDidChangeAuthorization(_:)  ← automatic
+    //                               ├─ .authorizedAlways   → startTracking()
+    //                               ├─ .authorizedWhenInUse → startTracking()
+    //                               ├─ .denied             → stopTracking()
+    //                               └─ .notDetermined      → (wait for user)
     @StateObject private var locationManager = AdaptiveLocationManager.shared
     // @StateObject private var sensorKitManager = SensorKitManager()
     
@@ -64,19 +78,69 @@ struct SensingAppApp: App {
 
 
 class AppDelegate: NSObject, UIApplicationDelegate {
+    /*
+     This function is executed every time when we launch the app for the first
+     or by "geo-fence" trick.
+     
+     The launch sequence from a killed state (by iOS) using geo-fence are the following:
+     1. application(_:willFinishLaunchingWithOptions:) — if implemented in App​Delegate
+     2. application(_:didFinishLaunchingWithOptions:) — we access AdaptiveLocationManager.shared
+        unconditionally, which forces the singleton init() to run now (before scene connects).
+     3. AdaptiveLocationManager.init() sets location​Manager​.delegate = self,
+        causing iOS to immediately call...
+     4. locationManagerDidChangeAuthorization — which calls start​Tracking() if already authorized
+     5. didExitRegion — fires on the delegate
+     Note: UIApplication.LaunchOptionsKey.location (previously used to detect location-triggered
+     relaunches) is deprecated in iOS 26. The CLLocationManagerDelegate approach above is the
+     Apple-recommended replacement and covers all launch types including background relaunches.
+
+     Note on BFU (before first unlock)
+     - After a phone restart, the geo-fence stays activated
+       However, until the phone is unlocked by the user,
+       the geo-fence is not delivered even if the user changes
+       location under BFU. However, after phone lock, the
+       geo-fence change is delivered. The only caveat is when
+       the geo-fence exit happens, we lose that exact timestamp.
+     
+     Known bug:
+     - Spine surgery patients may not move outside of home
+       so if they do not leave the house, the geo-fence is never
+       triggered after a restart.
+     - We need to create a pulse from the app.
+        - Either from silent notification
+        - Or when a background task is triggered
+        - Or when healthkit background delivery is triggered.
+     
+     */
+    
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         print("App launched")
+        
+        
 
-        // If iOS relaunched us in the background to deliver a location event
-        // (geofence exit / significant change), resume location tracking. Sensor
-        // recording is started unconditionally below, so it resumes regardless.
+        // Detect geofence-triggered relaunch for logging purposes.
+        // UIApplication.LaunchOptionsKey.location is deprecated in iOS 26 but there
+        // is no direct replacement for detecting this at didFinishLaunching time.
         if launchOptions?[.location] != nil {
-            print("Relaunched by location event — resuming tracking")
-            Logger.shared.append("Relaunched by location event — resuming tracking")
-            AdaptiveLocationManager.shared.startTracking()
+            print("Relaunched by geofence/location event")
+            Logger.shared.append("Relaunched by geofence/location event")
+
+            // Force AdaptiveLocationManager to initialize now, before the SwiftUI scene
+            // connects. This is critical for geofence-triggered background relaunches:
+            // setting delegate = self in init() causes iOS to call
+            // locationManagerDidChangeAuthorization immediately, which calls startTracking()
+            // if already authorized — well before the scene or any @StateObject exists.
+            //
+            // This call ensure after geo-fence relaunch that tracking starts.
+            // with check if authorization exists
+            //
+            _ = AdaptiveLocationManager.shared
+
+        } else {
+            Logger.shared.append("didFinishLaunchingWithOptions — normal launch")
         }
 
         if let folderURL = createFolder(named: "logs") {
@@ -88,7 +152,12 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         if let folderURL = createFolder(named: "processed") {
             print("Ready to use: \(folderURL)")
         }
-        
+        sealOrphanedPartFiles()
+        if let docsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            SQLiteSaver.foldLeftoverWALFiles(in: docsURL.appendingPathComponent("to-be-processed"),
+                                             activeName: UserDefaults.standard.string(forKey: "dbFileName"))
+        }
+
         //forcing sqlite files to initialize
         //        _ = SQLiteSaver.shared
         
@@ -103,9 +172,46 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         //This will start recording the sensor data if
         //authorization is already available
         #if !targetEnvironment(simulator)
+      
+        /*
         // Issue #83: sensors still undecided are asked for by the SensorKit
         // permission card (PermissionAudit), not with a bare sheet at launch.
         SensorKitRegistry.startAllRecording(checkAuthorization: true)
+        */
+      
+        SensorKitRegistry.all.forEach { $0.startRecordingWithAuthorizationCheck() }
+        // Issue #74: ask once for sensors added after the participant onboarded.
+        SensorKitRegistry.requestMissingAuthorizationIfNeeded()
+
+        /* Mash Todo: Check if we need this.
+         */
+        SensorKitAccelerometerFetcher.shared.startRecordingWithAuthorizationCheck()
+        //SensorKitGyroscopeFetcher.shared.startRecordingWithAuthorizationCheck()
+        //SensorKitWristDetectionFetcher.shared.startRecordingWithAuthorizationCheck()
+        SensorKitPPGFetcher.shared.startRecordingWithAuthorizationCheck()
+        SensorKitAmbientLightFetcher.shared.startRecordingWithAuthorizationCheck()
+        SensorKitDeviceUsageFetcher.shared.startRecordingWithAuthorizationCheck()
+        SensorKitWristTemperatureFetcher.shared.startRecordingWithAuthorizationCheck()
+        SensorKitHeartRateFetcher.shared.startRecordingWithAuthorizationCheck()
+
+        // Gap windows found on the server, copied onto the phone to fetch again
+        // (SensorKitRecheck). Read once, then renamed.
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let url = docs.appendingPathComponent(SensorKitRecheck.importFileName)
+            if FileManager.default.fileExists(atPath: url.path) {
+                let chunks = Dictionary(uniqueKeysWithValues: SensorKitRegistry.all.map { ($0.prefix, $0.chunkLength) })
+                let n = SensorKitRecheck.importFile(url, chunks: chunks)
+                Logger.shared.append("Queued \(n) gap window(s) from \(SensorKitRecheck.importFileName) for a recheck")
+            }
+        }
+
+        // Runs on every launch, including background relaunches for location
+        BackgroundScheduler.shared.fetchSensorKitIfDue(trigger: "relaunch")
+        // Log Low Power Mode changes: it stops iOS running background tasks
+        NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange,
+                                               object: nil, queue: .main) { _ in
+            BackgroundScheduler.shared.logBackgroundSettings(reason: "Low Power Mode changed")
+        }
         #endif
         
         registerForPushNotifications()
@@ -173,6 +279,18 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         BackgroundScheduler.shared.scheduleBGProcessingTask()
         BackgroundScheduler.shared.scheduleBackgroundSensorkitFetch()
         BackgroundScheduler.shared.scheduleHealthResearchBGProcessingTask()
+
+        // A silent push (every 15 min from the server, delivered when iOS
+        // chooses) is a chance to fetch if the phone happens to be unlocked.
+        // iOS must be told when we are done; never telling it can cost the
+        // app future background time.
+        #if !targetEnvironment(simulator)
+        BackgroundScheduler.shared.fetchSensorKitIfDue(trigger: "silent push", onDecision: { started in
+            completionHandler(started ? .newData : .noData)
+        })
+        #else
+        completionHandler(.noData)
+        #endif
     }
 
     func applicationDidEnterBackground(_ application: UIApplication) {
@@ -185,6 +303,35 @@ class AppDelegate: NSObject, UIApplicationDelegate {
 
     func applicationWillTerminate(_ application: UIApplication) {
         print("App is about to terminate")
+    }
+
+    /// Seals ".part" files left behind by a previous run. Nothing holds them open
+    /// now, so renaming them hands them to the uploader instead of stranding them.
+    func sealOrphanedPartFiles() {
+        let fileManager = FileManager.default
+        guard let docsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let toBeProcessed = docsURL.appendingPathComponent("to-be-processed")
+
+        let urls = (try? fileManager.contentsOfDirectory(at: toBeProcessed,
+                                                         includingPropertiesForKeys: nil,
+                                                         options: [.skipsHiddenFiles])) ?? []
+        for url in urls where url.pathExtension == SensorKitFetcher.partExtension {
+            // Cut off a chunk that was being written when the app was killed;
+            // it is fetched again in full, so its rows would be duplicates.
+            guard SensorKitFetcher.trimToCommitted(url) else {
+                Logger.shared.append("Deleted orphaned \(url.lastPathComponent): no completed chunk")
+                continue
+            }
+            do {
+                // seal() picks a free name if the final one is taken; deleting
+                // the .part in that case would throw its rows away.
+                let sealed = try fileManager.seal(url)
+                print("Sealed orphaned \(sealed.lastPathComponent)")
+                Logger.shared.append("Sealed orphaned \(sealed.lastPathComponent)")
+            } catch {
+                print("Failed to seal orphaned \(url.lastPathComponent): \(error)")
+            }
+        }
     }
 
     func createFolder(
